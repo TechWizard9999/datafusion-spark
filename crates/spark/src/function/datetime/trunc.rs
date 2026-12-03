@@ -8,7 +8,9 @@ use arrow::compute::DatePart;
 use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use datafusion_common::types::{NativeType, logical_date, logical_string};
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{Result, ScalarValue, internal_err, plan_err};
+use datafusion_common::{
+    Result, ScalarValue, exec_datafusion_err, internal_err, plan_datafusion_err,
+};
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::{
@@ -101,8 +103,32 @@ impl ScalarUDFImpl for SparkTrunc {
         )))
     }
 
-    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        internal_err!("spark trunc should have been simplified to standard date_trunc")
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [dt, fmt] = take_function_args(self.name(), args.args)?;
+        let fmt = match &fmt {
+            ColumnarValue::Scalar(fmt) => Some(fmt),
+            ColumnarValue::Array(_) => None,
+        };
+        let fmt = check_fmt(fmt).map_err(|e| exec_datafusion_err!("{e}"))?;
+
+        // Same as the simplified form: date_trunc on a timestamp, cast back to the input type
+        let ts_type = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        let ts_field = Arc::new(Field::new(self.name(), ts_type.clone(), true));
+        datafusion_functions::datetime::date_trunc()
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![
+                    ColumnarValue::Scalar(ScalarValue::new_utf8(fmt)),
+                    dt.cast_to(&ts_type, None)?,
+                ],
+                arg_fields: vec![
+                    Arc::new(Field::new("fmt", DataType::Utf8, false)),
+                    Arc::clone(&ts_field),
+                ],
+                number_rows: args.number_rows,
+                return_field: ts_field,
+                config_options: args.config_options,
+            })?
+            .cast_to(args.return_field.data_type(), None)
     }
 
     fn simplify(
@@ -111,38 +137,8 @@ impl ScalarUDFImpl for SparkTrunc {
         info: &SimplifyContext,
     ) -> Result<ExprSimplifyResult> {
         let [dt_expr, fmt_expr] = take_function_args(self.name(), args)?;
-
-        let fmt = match fmt_expr.as_literal() {
-            Some(ScalarValue::Utf8(Some(v)))
-            | Some(ScalarValue::Utf8View(Some(v)))
-            | Some(ScalarValue::LargeUtf8(Some(v))) => v.to_lowercase(),
-            _ => {
-                return plan_err!(
-                    "Second argument of `TRUNC` must be non-null scalar Utf8"
-                );
-            }
-        };
-
-        // Map Spark-specific fmt aliases to datafusion ones
-        let fmt = match fmt.as_str() {
-            "yy" | "yyyy" => "year",
-            "mm" | "mon" => "month",
-            other => other,
-        };
-
-        // Accept shared DatePart aliases for the date parts supported by TRUNC.
-        if !matches!(
-            DatePart::from_str(fmt),
-            Ok(DatePart::Year
-                | DatePart::Month
-                | DatePart::Day
-                | DatePart::Week
-                | DatePart::Quarter)
-        ) {
-            return plan_err!(
-                "The format argument of `TRUNC` must represent a year, month, day, week, or quarter."
-            );
-        }
+        let fmt =
+            check_fmt(fmt_expr.as_literal()).map_err(|e| plan_datafusion_err!("{e}"))?;
         let return_type = dt_expr.get_type(info.schema())?;
 
         let fmt_expr = Expr::Literal(ScalarValue::new_utf8(fmt), None);
@@ -161,5 +157,77 @@ impl ScalarUDFImpl for SparkTrunc {
             ))
             .cast_to(&return_type, info.schema())?,
         ))
+    }
+}
+
+/// Checks the `fmt` argument and maps it to a `date_trunc` unit. Returns the error
+/// message, so `simplify` and `invoke_with_args` can each pick the error kind.
+fn check_fmt(fmt: Option<&ScalarValue>) -> std::result::Result<String, &'static str> {
+    let fmt = match fmt {
+        Some(ScalarValue::Utf8(Some(v)))
+        | Some(ScalarValue::Utf8View(Some(v)))
+        | Some(ScalarValue::LargeUtf8(Some(v))) => v.to_lowercase(),
+        _ => return Err("Second argument of `TRUNC` must be non-null scalar Utf8"),
+    };
+
+    // Map Spark-specific fmt aliases to datafusion ones
+    let fmt = match fmt.as_str() {
+        "yy" | "yyyy" => "year",
+        "mm" | "mon" => "month",
+        other => other,
+    };
+
+    // Accept shared DatePart aliases for the date parts supported by TRUNC.
+    if !matches!(
+        DatePart::from_str(fmt),
+        Ok(DatePart::Year
+            | DatePart::Month
+            | DatePart::Day
+            | DatePart::Week
+            | DatePart::Quarter)
+    ) {
+        return Err(
+            "The format argument of `TRUNC` must represent a year, month, day, week, or quarter.",
+        );
+    }
+    Ok(fmt.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use arrow::array::StringArray;
+    use datafusion_common::config::ConfigOptions;
+
+    /// Calls `invoke_with_args` directly, without `simplify`
+    fn invoke(fmt: ColumnarValue) -> Result<ColumnarValue> {
+        SparkTrunc::new().invoke_with_args(ScalarFunctionArgs {
+            args: vec![ColumnarValue::Scalar(ScalarValue::Date32(Some(0))), fmt],
+            arg_fields: vec![
+                Arc::new(Field::new("date", DataType::Date32, true)),
+                Arc::new(Field::new("fmt", DataType::Utf8, true)),
+            ],
+            number_rows: 1,
+            return_field: Arc::new(Field::new("trunc", DataType::Date32, true)),
+            config_options: Arc::new(ConfigOptions::default()),
+        })
+    }
+
+    #[test]
+    fn invoke_rejects_bad_fmt() {
+        let null = ColumnarValue::Scalar(ScalarValue::Utf8(None));
+        let column = ColumnarValue::Array(Arc::new(StringArray::from(vec!["year"])));
+        for fmt in [null, column] {
+            assert_eq!(
+                invoke(fmt).unwrap_err().strip_backtrace(),
+                "Execution error: Second argument of `TRUNC` must be non-null scalar Utf8"
+            );
+        }
+        let fmt = ColumnarValue::Scalar(ScalarValue::new_utf8("test"));
+        assert_eq!(
+            invoke(fmt).unwrap_err().strip_backtrace(),
+            "Execution error: The format argument of `TRUNC` must represent a year, month, day, week, or quarter."
+        );
     }
 }
