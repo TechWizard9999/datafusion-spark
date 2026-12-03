@@ -3,56 +3,56 @@
 # SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 query D
-SELECT add_months('2016-07-30'::date, 1::int);
+SELECT add_months(CAST('2016-07-30' AS date), CAST(1 AS int));
 ----
 2016-08-30
 
 query D
-SELECT add_months('2016-07-30'::date, 0::int);
+SELECT add_months(CAST('2016-07-30' AS date), CAST(0 AS int));
 ----
 2016-07-30
 
 query D
-SELECT add_months('2016-07-30'::date, 10000::int);
+SELECT add_months(CAST('2016-07-30' AS date), CAST(10000 AS int));
 ----
 2849-11-30
 
 # Test integer overflow
 query error
-SELECT add_months('2016-07-30'::date, 2147483647::int);
+SELECT add_months(CAST('2016-07-30' AS date), CAST(2147483647 AS int));
 ----
 DataFusion error: Arrow error: Compute error: Date arithmetic overflow: 17012 + 2147483647 months
 
 
 query D
-SELECT add_months('2016-07-30'::date, -5::int);
+SELECT add_months(CAST('2016-07-30' AS date), -CAST(5 AS int));
 ----
 2016-02-29
 
 # Test with NULL values
 query D
-SELECT add_months(NULL::date, 1::int);
+SELECT add_months(CAST(NULL AS date), CAST(1 AS int));
 ----
 NULL
 
 query D
-SELECT add_months('2016-07-30'::date, NULL::int);
+SELECT add_months(CAST('2016-07-30' AS date), CAST(NULL AS int));
 ----
 NULL
 
 query D
-SELECT add_months(NULL::date, NULL::int);
+SELECT add_months(CAST(NULL AS date), CAST(NULL AS int));
 ----
 NULL
 
 # Column arguments, with the day clamped to the end of a shorter month
 query D
 SELECT add_months(d, m) FROM VALUES
-  ('2016-07-30'::date, 1::int),
-  ('2016-08-31'::date, 1::int),
-  ('2024-01-31'::date, 1::int),
-  (NULL::date, 1::int),
-  ('2016-07-30'::date, NULL::int)
+  (CAST('2016-07-30' AS date), CAST(1 AS int)),
+  (CAST('2016-08-31' AS date), CAST(1 AS int)),
+  (CAST('2024-01-31' AS date), CAST(1 AS int)),
+  (CAST(NULL AS date), CAST(1 AS int)),
+  (CAST('2016-07-30' AS date), CAST(NULL AS int))
   AS t(d, m);
 ----
 2016-08-30
@@ -63,7 +63,7 @@ NULL
 
 # Scalar date with a column of months
 query D
-SELECT add_months('2024-01-31'::date, m) FROM VALUES (1::int), (-1::int), (13::int) AS t(m);
+SELECT add_months(CAST('2024-01-31' AS date), m) FROM VALUES (CAST(1 AS int)), (-CAST(1 AS int)), (CAST(13 AS int)) AS t(m);
 ----
 2024-02-29
 2023-12-31
@@ -71,7 +71,7 @@ SELECT add_months('2024-01-31'::date, m) FROM VALUES (1::int), (-1::int), (13::i
 
 # Column of dates with a scalar month count
 query D
-SELECT add_months(d, 1::int) FROM VALUES ('2016-01-31'::date), ('2016-02-29'::date), (NULL::date) AS t(d);
+SELECT add_months(d, CAST(1 AS int)) FROM VALUES (CAST('2016-01-31' AS date)), (CAST('2016-02-29' AS date)), (CAST(NULL AS date)) AS t(d);
 ----
 2016-02-29
 2016-03-29
@@ -80,7 +80,7 @@ NULL
 # Spark implicitly casts a string to DATE and returns 2024-02-29 (https://github.com/apache/datafusion-spark/issues/41)
 # xfail spark: Spark implicitly casts a string argument to DATE/TIMESTAMP, invalid strings give NULL (https://github.com/apache/datafusion-spark/issues/41)
 statement error Failed to coerce arguments to satisfy a call to 'add_months' function
-SELECT add_months('2024-01-31', 1::INT);
+SELECT add_months('2024-01-31', CAST(1 AS INT));
 
 # An integer literal is BIGINT here and INT in Spark, where this returns 2024-02-29 (https://github.com/apache/datafusion-spark/issues/97)
 # xfail spark: An integer literal is BIGINT here and INT in Spark (https://github.com/apache/datafusion-spark/issues/97)

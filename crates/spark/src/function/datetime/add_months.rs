@@ -3,10 +3,10 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::ops::Add;
-use std::sync::Arc;
 
+use crate::function::nullability::SparkNullability;
 use arrow::compute::kernels::numeric::add;
-use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
+use arrow::datatypes::{DataType, FieldRef, IntervalUnit};
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{Result, internal_err};
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
@@ -16,6 +16,9 @@ use datafusion_expr::{
 };
 use datafusion_macros::user_doc;
 use datafusion_physical_expr_common::datum::apply;
+
+/// Spark's `AddMonths` is a null-intolerant `BinaryExpression`.
+const NULLABILITY: SparkNullability = SparkNullability::null_intolerant();
 
 /// Spark-compatible `add_months` expression.
 ///
@@ -83,13 +86,7 @@ impl ScalarUDFImpl for SparkAddMonths {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let nullable = args.arg_fields.iter().any(|f| f.is_nullable());
-
-        Ok(Arc::new(Field::new(
-            self.name(),
-            DataType::Date32,
-            nullable,
-        )))
+        Ok(NULLABILITY.return_field(self.name(), DataType::Date32, args.arg_fields))
     }
 
     fn documentation(&self) -> Option<&Documentation> {
