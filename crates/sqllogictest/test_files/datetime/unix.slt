@@ -27,7 +27,7 @@ NULL
 
 # Column input, including NULL
 query I
-SELECT unix_date(d) FROM VALUES ('1970-01-02'::date), ('1900-01-02'::date), (NULL::date) AS t(d);
+SELECT unix_date(d) FROM VALUES (CAST('1970-01-02' AS date)), (CAST('1900-01-02' AS date)), (CAST(NULL AS date)) AS t(d);
 ----
 1
 -25566
