@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::function::nullability::SparkNullability;
-use arrow::compute::kernels::numeric::sub;
+use arrow::compute::kernels::numeric::sub_wrapping;
 use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::types::{NativeType, logical_date, logical_string};
 use datafusion_common::utils::take_function_args;
@@ -116,16 +116,14 @@ impl ScalarUDFImpl for SparkDateDiff {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        // Same as the simplified form: CAST(CAST(end AS DATE) - CAST(start AS DATE) AS INT),
-        // where DATE - DATE is an Int64 number of days
+        // Same as the simplified form: the day counts subtracted as INT. Like Spark's
+        // Java int, the subtraction wraps on overflow
         let [end, start] = take_function_args(self.name(), args.args)?;
-        let end = end
-            .cast_to(&DataType::Date32, None)?
-            .cast_to(&DataType::Int64, None)?;
-        let start = start
-            .cast_to(&DataType::Date32, None)?
-            .cast_to(&DataType::Int64, None)?;
-        apply(&end, &start, sub)?.cast_to(&DataType::Int32, None)
+        let days = |date: ColumnarValue| -> Result<ColumnarValue> {
+            date.cast_to(&DataType::Date32, None)?
+                .cast_to(&DataType::Int32, None)
+        };
+        apply(&days(end)?, &days(start)?, sub_wrapping)
     }
 
     fn simplify(
@@ -133,12 +131,17 @@ impl ScalarUDFImpl for SparkDateDiff {
         args: Vec<Expr>,
         info: &SimplifyContext,
     ) -> Result<ExprSimplifyResult> {
+        // CAST(CAST(end AS DATE) AS INT) - CAST(CAST(start AS DATE) AS INT), where
+        // INT minus INT wraps on overflow like Spark
         let [end, start] = take_function_args(self.name(), args)?;
-        let end = end.cast_to(&DataType::Date32, info.schema())?;
-        let start = start.cast_to(&DataType::Date32, info.schema())?;
-        Ok(ExprSimplifyResult::Simplified(
-            binary_expr(end, Operator::Minus, start)
-                .cast_to(&DataType::Int32, info.schema())?,
-        ))
+        let days = |date: Expr| -> Result<Expr> {
+            date.cast_to(&DataType::Date32, info.schema())?
+                .cast_to(&DataType::Int32, info.schema())
+        };
+        Ok(ExprSimplifyResult::Simplified(binary_expr(
+            days(end)?,
+            Operator::Minus,
+            days(start)?,
+        )))
     }
 }

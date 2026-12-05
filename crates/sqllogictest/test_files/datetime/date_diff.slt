@@ -58,6 +58,29 @@ SELECT date_diff(CAST('2020-01-01' AS date), CAST('1970-01-01' AS date));
 ----
 18262
 
+query I
+SELECT date_diff(CAST('1900-01-01' AS date), CAST('1970-01-01' AS date));
+----
+-25567
+
+# A time of day before 1970 rounds down to the earlier day
+query I
+SELECT date_diff(CAST('1969-12-31 12:00:00' AS timestamp), CAST('1970-01-01' AS date));
+----
+-1
+
+query I
+SELECT date_diff(d, '1970-01-01') FROM VALUES (CAST('1969-12-31' AS date)), (NULL) AS v(d);
+----
+-1
+NULL
+
+# The day count wraps around on overflow, like Spark's Java int
+query I
+SELECT date_diff(date_from_unix_date(2147483647), date_from_unix_date(-1));
+----
+-2147483648
+
 # timestamp input
 query I
 SELECT date_diff(CAST('2009-07-30 12:34:56' AS timestamp), CAST('2009-07-31 23:45:01' AS timestamp));
