@@ -24,6 +24,11 @@ SELECT trunc(CAST('2009-02-12' AS date), CAST('QUARTER' AS string));
 ----
 2009-01-01
 
+query D
+SELECT trunc(CAST('2009-11-12' AS date), CAST('QUARTER' AS string));
+----
+2009-10-01
+
 # MONTH - truncate to first date of month
 query D
 SELECT trunc(CAST('2009-02-12' AS date), CAST('MONTH' AS string));
@@ -52,6 +57,12 @@ SELECT trunc(CAST('2009-02-12' AS date), CAST('WEEK' AS string));
 ----
 2009-02-09
 
+# A Sunday goes back to the Monday before it
+query D
+SELECT trunc(CAST('2009-02-15' AS date), CAST('WEEK' AS string));
+----
+2009-02-09
+
 # string input
 query D
 SELECT trunc(CAST('2009-02-12' AS string), CAST('YEAR' AS string));
@@ -77,17 +88,34 @@ SELECT trunc(CAST(NULL AS date), CAST('YEAR' AS string));
 ----
 NULL
 
-# The error comes from planning in simplify mode and from execution in evaluate mode,
-# so the message differs.
+# Dates outside the nanosecond timestamp range
+query D
+SELECT trunc(CAST('1500-06-15' AS date), CAST('YEAR' AS string));
+----
+1500-01-01
+
+query D
+SELECT trunc(CAST('9999-12-31' AS date), CAST('MONTH' AS string));
+----
+9999-12-01
+
+query D
+SELECT trunc(column1, CAST('YEAR' AS string))
+FROM VALUES (CAST('1500-06-15' AS date)), (CAST('2009-02-12' AS date));
+----
+1500-01-01
+2009-01-01
+
 # xfail spark: Spark returns NULL for an unsupported or NULL trunc/date_trunc format (https://github.com/apache/datafusion-spark/issues/40)
-skipif evaluate
-query error DataFusion error: Optimizer rule 'simplify_expressions' failed\ncaused by\nError during planning: Second argument of `TRUNC` must be non-null scalar Utf8
+query error Second argument of `TRUNC` must be non-null scalar Utf8
 SELECT trunc(CAST('2009-02-12' AS date), CAST(NULL AS string));
 
 # incorrect format
-# The error comes from planning in simplify mode and from execution in evaluate mode,
-# so the message differs.
 # xfail spark: Spark returns NULL for an unsupported or NULL trunc/date_trunc format (https://github.com/apache/datafusion-spark/issues/40)
-skipif evaluate
-query error DataFusion error: Optimizer rule 'simplify_expressions' failed\ncaused by\nError during planning: The format argument of `TRUNC` must represent a year, month, day, week, or quarter.
+query error The format argument of `TRUNC` must represent a year, month, day, week, or quarter\.
 SELECT trunc(CAST('2009-02-12' AS date), CAST('test' AS string));
+
+# format from a column
+# xfail spark: Spark evaluates a column-valued trunc/date_trunc format per row (https://github.com/apache/datafusion-spark/issues/40)
+query error Second argument of `TRUNC` must be non-null scalar Utf8
+SELECT trunc(CAST('2009-02-12' AS date), column1) FROM VALUES (CAST('YEAR' AS string));
