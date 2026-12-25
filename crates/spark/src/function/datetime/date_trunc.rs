@@ -13,8 +13,7 @@ use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::{
     Coercion, ColumnarValue, Documentation, Expr, ExprSchemable, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignatureClass,
-    Volatility,
+    ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignatureClass, Volatility,
 };
 use datafusion_macros::user_doc;
 
@@ -122,40 +121,21 @@ impl ScalarUDFImpl for SparkDateTrunc {
             return exec_err!("{FMT_ERROR}");
         };
 
-        let ts = if is_sub_second(&fmt) {
-            ts
-        } else {
-            let DataType::Timestamp(unit, tz) = ts.data_type() else {
-                return internal_err!(
-                    "date_trunc expects a timestamp, got {}",
-                    ts.data_type()
-                );
-            };
-            let ts = match &config_options.execution.time_zone {
-                Some(session_tz) => ts.cast_to(
-                    &DataType::Timestamp(
-                        TimeUnit::Microsecond,
-                        Some(Arc::from(session_tz.as_str())),
-                    ),
-                    None,
-                )?,
-                None => ts,
-            };
-            let local_time = invoke_udf(
-                &datafusion_functions::datetime::to_local_time(),
-                vec![ts],
+        let ts_type = ts.data_type();
+        let ts = ts.cast_to(&in_session_time_zone(&ts_type, &config_options), None)?;
+        let ts_field = Arc::new(Field::new("ts", ts.data_type(), true));
+        datafusion_functions::datetime::date_trunc()
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![ColumnarValue::Scalar(ScalarValue::new_utf8(fmt)), ts],
+                arg_fields: vec![
+                    Arc::new(Field::new("fmt", DataType::Utf8, false)),
+                    Arc::clone(&ts_field),
+                ],
                 number_rows,
-                &config_options,
-            )?;
-            local_time.cast_to(&DataType::Timestamp(unit, tz), None)?
-        };
-
-        invoke_udf(
-            &datafusion_functions::datetime::date_trunc(),
-            vec![ColumnarValue::Scalar(ScalarValue::new_utf8(fmt)), ts],
-            number_rows,
-            &config_options,
-        )
+                return_field: ts_field,
+                config_options,
+            })?
+            .cast_to(&ts_type, None)
     }
 
     fn simplify(
@@ -168,56 +148,18 @@ impl ScalarUDFImpl for SparkDateTrunc {
         let Some(fmt) = parse_fmt(fmt_expr.as_literal()) else {
             return plan_err!("{FMT_ERROR}");
         };
-        let fmt = fmt.as_str();
 
-        let session_tz = info.config_options().execution.time_zone.clone();
         let ts_type = ts_expr.get_type(info.schema())?;
+        let session_type = in_session_time_zone(&ts_type, info.config_options());
+        let ts_expr = ts_expr.cast_to(&session_type, info.schema())?;
+        let truncated = Expr::ScalarFunction(ScalarFunction::new_udf(
+            datafusion_functions::datetime::date_trunc(),
+            vec![Expr::Literal(ScalarValue::new_utf8(fmt), None), ts_expr],
+        ));
 
-        // Spark interprets timestamps in the session timezone before truncating,
-        // then returns a timestamp at microsecond precision.
-        // See: https://github.com/apache/spark/blob/f310f4fcc95580a6824bc7d22b76006f79b8804a/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/util/DateTimeUtils.scala#L492
-        //
-        // For sub-second truncations (second, millisecond, microsecond), timezone
-        // adjustment is unnecessary since timezone offsets are whole seconds.
-        let ts_expr = match (&ts_type, fmt) {
-            // Sub-second truncations don't need timezone adjustment
-            (_, fmt) if is_sub_second(fmt) => ts_expr,
-
-            // convert to session timezone, strip timezone and convert back to original timezone
-            (DataType::Timestamp(unit, tz), _) => {
-                let ts_expr = match &session_tz {
-                    Some(session_tz) => ts_expr.cast_to(
-                        &DataType::Timestamp(
-                            TimeUnit::Microsecond,
-                            Some(Arc::from(session_tz.as_str())),
-                        ),
-                        info.schema(),
-                    )?,
-                    None => ts_expr,
-                };
-                Expr::ScalarFunction(ScalarFunction::new_udf(
-                    datafusion_functions::datetime::to_local_time(),
-                    vec![ts_expr],
-                ))
-                .cast_to(&DataType::Timestamp(*unit, tz.clone()), info.schema())?
-            }
-
-            _ => {
-                return plan_err!(
-                    "Second argument of `DATE_TRUNC` must be Timestamp, got {}",
-                    ts_type
-                );
-            }
-        };
-
-        let fmt_expr = Expr::Literal(ScalarValue::new_utf8(fmt), None);
-
-        Ok(ExprSimplifyResult::Simplified(Expr::ScalarFunction(
-            ScalarFunction::new_udf(
-                datafusion_functions::datetime::date_trunc(),
-                vec![fmt_expr, ts_expr],
-            ),
-        )))
+        Ok(ExprSimplifyResult::Simplified(
+            truncated.cast_to(&ts_type, info.schema())?,
+        ))
     }
 }
 
@@ -236,38 +178,15 @@ fn parse_fmt(fmt: Option<&ScalarValue>) -> Option<String> {
     Some(unit.to_string())
 }
 
-/// Time zone offsets are whole seconds, so these units need no time zone adjustment
-fn is_sub_second(unit: &str) -> bool {
-    matches!(unit, "second" | "millisecond" | "microsecond")
-}
-
-/// Runs a DataFusion function on evaluated arguments
-fn invoke_udf(
-    udf: &ScalarUDF,
-    args: Vec<ColumnarValue>,
-    number_rows: usize,
-    config_options: &Arc<ConfigOptions>,
-) -> Result<ColumnarValue> {
-    let arg_fields: Vec<FieldRef> = args
-        .iter()
-        .map(|arg| Arc::new(Field::new(udf.name(), arg.data_type(), true)))
-        .collect();
-    let scalar_arguments: Vec<Option<&ScalarValue>> = args
-        .iter()
-        .map(|arg| match arg {
-            ColumnarValue::Scalar(scalar) => Some(scalar),
-            ColumnarValue::Array(_) => None,
-        })
-        .collect();
-    let return_field = udf.return_field_from_args(ReturnFieldArgs {
-        arg_fields: &arg_fields,
-        scalar_arguments: &scalar_arguments,
-    })?;
-    udf.invoke_with_args(ScalarFunctionArgs {
-        args,
-        arg_fields,
-        number_rows,
-        return_field,
-        config_options: Arc::clone(config_options),
-    })
+/// Spark truncates in the session time zone, so this is the type to truncate `ts`
+/// in. A timestamp without a time zone is already a local time and keeps its type.
+///
+/// See: <https://github.com/apache/spark/blob/f310f4fcc95580a6824bc7d22b76006f79b8804a/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/util/DateTimeUtils.scala#L492>
+fn in_session_time_zone(ts_type: &DataType, config_options: &ConfigOptions) -> DataType {
+    match (ts_type, &config_options.execution.time_zone) {
+        (DataType::Timestamp(unit, Some(_)), Some(session_tz)) => {
+            DataType::Timestamp(*unit, Some(Arc::from(session_tz.as_str())))
+        }
+        _ => ts_type.clone(),
+    }
 }

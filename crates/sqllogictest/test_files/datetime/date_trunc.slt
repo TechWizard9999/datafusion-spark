@@ -145,15 +145,23 @@ SELECT date_trunc('DAY', arrow_cast(timestamp '2024-07-15T03:30:00', 'Timestamp(
 ----
 2024-07-15T00:00:00
 
+# Created in a UTC session, so that Spark can run the queries on it too
+statement ok
+CREATE TABLE utc_timestamps AS VALUES
+(arrow_cast('2024-07-15T03:30:00Z', 'Timestamp(Microsecond, Some("UTC"))')),
+(arrow_cast('2024-07-15T12:00:00Z', 'Timestamp(Microsecond, Some("UTC"))')),
+(arrow_cast(NULL, 'Timestamp(Microsecond, Some("UTC"))'));
+
 statement ok
 SET datafusion.execution.time_zone = 'America/New_York';
 
 # This timestamp is 03:30 UTC = 23:30 EDT (previous day) on July 14
 # With session timezone, truncation happens in America/New_York timezone
+# and the result is midnight there, which is 04:00 UTC
 query P
 SELECT date_trunc('DAY', arrow_cast(timestamp '2024-07-15T03:30:00', 'Timestamp(Microsecond, Some("UTC"))'));
 ----
-2024-07-14T00:00:00Z
+2024-07-14T04:00:00Z
 
 query P
 SELECT date_trunc('DAY', arrow_cast(timestamp '2024-07-15T03:30:00', 'Timestamp(Microsecond, None)'));
@@ -161,17 +169,23 @@ SELECT date_trunc('DAY', arrow_cast(timestamp '2024-07-15T03:30:00', 'Timestamp(
 2024-07-15T00:00:00
 
 query P
-SELECT date_trunc('DAY', column1)
-FROM VALUES
-(arrow_cast(timestamp '2024-07-15T03:30:00', 'Timestamp(Microsecond, Some("UTC"))')),
-(arrow_cast(timestamp '2024-07-15T12:00:00', 'Timestamp(Microsecond, Some("UTC"))')),
-(arrow_cast(NULL, 'Timestamp(Microsecond, Some("UTC"))'));
+SELECT date_trunc('DAY', column1) FROM utc_timestamps;
 ----
-2024-07-14T00:00:00Z
-2024-07-15T00:00:00Z
+2024-07-14T04:00:00Z
+2024-07-15T04:00:00Z
 NULL
 
-# Sub-second units are not shifted to the session time zone
+# 01:30 happens twice when daylight saving ends, and each keeps its own hour
+query I
+SELECT unix_seconds(date_trunc('HOUR', column1))
+FROM VALUES
+(arrow_cast('2024-11-03T05:30:00Z', 'Timestamp(Microsecond, Some("America/New_York"))')),
+(arrow_cast('2024-11-03T06:30:00Z', 'Timestamp(Microsecond, Some("America/New_York"))'));
+----
+1730610000
+1730613600
+
+# A second starts at the same instant in every time zone
 query P
 SELECT date_trunc('SECOND', arrow_cast(timestamp '2024-07-15T03:30:15.5', 'Timestamp(Microsecond, Some("UTC"))'));
 ----
@@ -179,3 +193,6 @@ SELECT date_trunc('SECOND', arrow_cast(timestamp '2024-07-15T03:30:15.5', 'Times
 
 statement ok
 RESET datafusion.execution.time_zone;
+
+statement ok
+DROP TABLE utc_timestamps;
